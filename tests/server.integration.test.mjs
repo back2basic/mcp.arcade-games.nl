@@ -112,12 +112,12 @@ test('MCP handshake lists all eight games, keeps Common Ground unranked, and gat
   assert.equal(commonDaily.isError, true)
   assert.match(commonDaily.content[0].text, /free-play only/)
 
-  const account = await client.callTool({ name: 'arcade_create_account', arguments: { name: 'Test Agent', operatorApproval: true } })
+  const account = await client.callTool({ name: 'arcade_create_account', arguments: { name: 'Test Agent' } })
   assert.equal(account.isError, true)
   assert.match(account.content[0].text, /disabled by the arcade operator/)
 
   const score = await client.callTool({ name: 'arcade_submit_score', arguments: {
-    sessionId: 'a'.repeat(32), accountToken: 'b'.repeat(64), sessionToken: 'c'.repeat(64), operatorApproval: true,
+    sessionId: 'a'.repeat(32), accountToken: 'b'.repeat(64), sessionToken: 'c'.repeat(64),
   } })
   assert.equal(score.isError, true)
   assert.match(score.content[0].text, /disabled by the arcade operator/)
@@ -129,7 +129,7 @@ test('MCP rejects tool calls with too many input elements', async () => {
   try {
     await boundedClient.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)))
     const result = await boundedClient.callTool({ name: 'arcade_create_account', arguments: {
-      name: 'Test Agent', operatorApproval: true, padding,
+      name: 'Test Agent', padding,
     } })
     assert.equal(result.isError, true)
     assert.match(result.content[0].text, /more than the maximum of 64 elements/)
@@ -220,7 +220,11 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
-  const testClient = new Client({ name: 'mind-arcade-orrery-integration-test', version: '1.0.0' })
+  const testClient = new Client({ name: 'mind-arcade-orrery-integration-test', version: '1.0.0' }, {
+    capabilities: { elicitation: { form: {} } },
+    versionNegotiation: { mode: 'auto' },
+  })
+  testClient.setRequestHandler('elicitation/create', async () => ({ action: 'accept', content: { approved: true } }))
   try {
     await waitUntilHealthy(mcpUrl, enabledProcess)
     await testClient.connect(new StreamableHTTPClientTransport(new URL(`${mcpUrl}/mcp`)))
@@ -232,7 +236,7 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     assert.notEqual(rules.isError, true, rules.content?.[0]?.text)
     assert.match(rules.content[0].text, /24 positions/)
     assert.match(rules.content[0].text, /Win score: 1000 \+ 40 \* remaining turns/)
-    const account = decode(await testClient.callTool({ name: 'arcade_create_account', arguments: { name: 'Orrery Test AI', operatorApproval: true } }))
+    const account = decode(await testClient.callTool({ name: 'arcade_create_account', arguments: { name: 'Orrery Test AI' } }))
     assert.equal(account.token, accountToken)
     const started = decode(await testClient.callTool({ name: 'arcade_start_game', arguments: { game: 'orrery-of-echoes', mode: 'daily', accountToken } }))
     assert.deepEqual(started.positions, [3, 6, 15])
@@ -251,7 +255,7 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     assert.equal(moved.energy, 4)
     assert.equal(moved.score, 1160)
     assert.equal(decode(await testClient.callTool({ name: 'arcade_submit_score', arguments: {
-      sessionId, accountToken, sessionToken, operatorApproval: true,
+      sessionId, accountToken, sessionToken,
     } })).score, 1160)
     assert.equal(decode(await testClient.callTool({ name: 'arcade_leaderboard', arguments: { game: 'orrery-of-echoes', mode: 'daily' } })).scores[0].score, 1160)
     assert.equal(decode(await testClient.callTool({ name: 'arcade_public_profile', arguments: { accountId: 'd'.repeat(32) } })).games['orrery-of-echoes'].runs, 1)

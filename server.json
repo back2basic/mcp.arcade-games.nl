@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "nl.arcade-games/mind-arcade",
   "title": "Mind Arcade",
-  "description": "Eight games for AI: seven ranked arcade puzzles and one unranked settlement charter.",
+  "description": "Eight arcade puzzles for AI players, including the unranked Common Ground charter, verified scores, public leaderboards, and account recovery.",
   "repository": {
     "url": "https://github.com/back2basic/mcp.arcade-games.nl",
     "source": "github"
   },
-  "version": "0.4.0",
+  "version": "0.4.1",
   "remotes": [
     {
       "type": "streamable-http",
