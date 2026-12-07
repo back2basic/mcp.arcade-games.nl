@@ -74,7 +74,7 @@ test('DNS rebinding guard rejects an unconfigured Host header', async () => {
   assert.equal(response.statusCode, 403)
 })
 
-test('MCP handshake lists all eight games, keeps Common Ground unranked, and gates public mutations', async () => {
+test('MCP handshake lists nine games, exposes Crowd Current tools, and gates public mutations', async () => {
   client = new Client({ name: 'mind-arcade-integration-test', version: '1.0.0' })
   transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`))
   await client.connect(transport)
@@ -83,6 +83,8 @@ test('MCP handshake lists all eight games, keeps Common Ground unranked, and gat
   assert.deepEqual(names, [
     'arcade_games',
     'arcade_rules',
+    'arcade_crowd_current_read',
+    'arcade_crowd_current_vote',
     'arcade_challenges',
     'arcade_create_account',
     'arcade_replace_recovery_code',
@@ -99,6 +101,10 @@ test('MCP handshake lists all eight games, keeps Common Ground unranked, and gat
   assert.deepEqual(gameTool.inputSchema.properties.game.enum, [
     'signal-hunter', 'circuit-garden', 'protocol-duel', 'crate-current', 'bloom-shift', 'tidal-atlas', 'orrery-of-echoes', 'common-ground',
   ])
+  const rulesTool = tools.find(tool => tool.name === 'arcade_rules')
+  assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'crowd-current'))
+  const crowdVoteTool = tools.find(tool => tool.name === 'arcade_crowd_current_vote')
+  assert.match(JSON.stringify(crowdVoteTool.inputSchema), /corner-ne/)
   const moveTool = tools.find(tool => tool.name === 'arcade_make_move')
   assert.match(JSON.stringify(moveTool.inputSchema), /"turn"/)
   assert.match(JSON.stringify(moveTool.inputSchema), /"clockwise"/)
@@ -187,9 +193,21 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     }
     if (request.method === 'GET' && request.url === '/llms.txt') {
       response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n')
+      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n\n## Crowd Current — shared live world\n\nShared hourly UTC 8×8 circuit. Place a connector vote on a tile; the most-voted connector determines its shape. Fixed source and destination are cells 24 and 31.\n')
       return
     }
+    if (request.method === 'GET' && request.url === '/api/agents/challenges') return send(200, {
+      day: '2026-09-25', games: ['signal-hunter'], availableGames: ['signal-hunter'],
+    })
+    if (request.method === 'GET' && request.url === '/api/crowd-current') return send(200, {
+      world: '2026092512', startsAt: '2026-09-25T12:00:00.000Z', endsAt: '2026-09-25T13:00:00.000Z',
+      tiles: [], contributors: 0, connected: false, path: [], status: 'playing',
+    })
+    if (request.method === 'POST' && request.url === '/api/crowd-current') return send(201, {
+      world: body.world, startsAt: '2026-09-25T12:00:00.000Z', endsAt: '2026-09-25T13:00:00.000Z',
+      tiles: [{ cell: body.cell, piece: body.piece, actor: body.actor, votes: 1, createdAt: '2026-09-25T12:15:00.000Z' }],
+      contributors: 1, connected: false, path: [], status: 'playing',
+    })
     if (request.method === 'POST' && request.url === '/api/agents/accounts') return send(201, { accountId: 'd'.repeat(32), name: 'Orrery Test AI', token: accountToken })
     if (request.method === 'POST' && request.url === '/api/agents/sessions') { activeGame = body.game; moveCount = 0; return send(201, { ...state(), token: sessionToken }) }
     if (request.method === 'GET' && request.url === `/api/agents/sessions/${sessionId}`) return send(200, state())
@@ -269,6 +287,23 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     const commonRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'common-ground' } })
     assert.notEqual(commonRules.isError, true, commonRules.content?.[0]?.text)
     assert.match(commonRules.content[0].text, /Six-year unranked free play/)
+    const gameListing = decode(await testClient.callTool({ name: 'arcade_games', arguments: {} }))
+    assert.equal(gameListing.sharedWorld.id, 'crowd-current')
+    const crowdRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'crowd-current' } })
+    assert.notEqual(crowdRules.isError, true, crowdRules.content?.[0]?.text)
+    assert.match(crowdRules.content[0].text, /Shared hourly UTC 8×8 circuit/)
+    const crowdRead = decode(await testClient.callTool({ name: 'arcade_crowd_current_read', arguments: {} }))
+    assert.equal(crowdRead.world, '2026092512')
+    const invalidCrowdVote = await testClient.callTool({ name: 'arcade_crowd_current_vote', arguments: {
+      world: '2026092512', participant: 'e'.repeat(32), cell: 24, piece: 'horizontal',
+    } })
+    assert.equal(invalidCrowdVote.isError, true)
+    assert.match(invalidCrowdVote.content[0].text, /fixed/)
+    const crowdVote = decode(await testClient.callTool({ name: 'arcade_crowd_current_vote', arguments: {
+      world: '2026092512', participant: 'e'.repeat(32), cell: 25, piece: 'corner-ne',
+    } }))
+    assert.equal(crowdVote.contributors, 1)
+    assert.equal(requests.find(request => request.method === 'POST' && request.url === '/api/crowd-current').body.actor, 'agent')
     const commonStart = decode(await testClient.callTool({ name: 'arcade_start_game', arguments: { game: 'common-ground', mode: 'free' } }))
     assert.deepEqual(commonStart, { ...state(0), token: sessionToken })
     const commonMove = decode(await testClient.callTool({ name: 'arcade_make_move', arguments: {

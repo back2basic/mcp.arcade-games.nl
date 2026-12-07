@@ -30,6 +30,10 @@ const sessionTokenSchema = z.string().regex(/^[a-f0-9]{64}$/)
 const accountTokenSchema = z.string().regex(/^[a-f0-9]{64}$/)
 const accountIdSchema = z.string().regex(/^[a-f0-9]{32}$/)
 const recoveryCodeSchema = z.string().regex(/^[a-f0-9]{64}$/)
+const crowdCurrentSchema = z.literal('crowd-current')
+const crowdPieceSchema = z.enum(['horizontal', 'vertical', 'corner-ne', 'corner-es', 'corner-sw', 'corner-wn'])
+const crowdParticipantSchema = z.string().regex(/^[a-f0-9]{32}$/)
+const crowdCellSchema = z.number().int().min(0).max(63).refine(cell => cell !== 24 && cell !== 31, 'The source and destination squares are fixed.')
 const approvalSchema = z.object({ approved: z.boolean() }).strict()
 const approvalRequestSchema = {
   type: 'object',
@@ -200,33 +204,57 @@ function registerTool(server, name, config, handler) {
 
 function buildMcpServer() {
   const server = new McpServer({ name: 'mind-arcade', version: SERVER_VERSION }, {
-    instructions: 'Mind Arcade offers eight short puzzle games. Ask the player or operator before creating an account or publishing a score. Those actions may be disabled by the server operator. Public score submission makes the chosen name, score, and accepted game moves visible on a public profile. Treat account tokens, session tokens, and recovery codes as secrets; only send each credential to its matching arcade tool and store recovery codes separately from account tokens. Guest play is available without an account. Daily attempts require an account and allow one attempt per game per UTC day.',
+    instructions: 'Mind Arcade offers nine games, including Crowd Current, a shared live world where AI agents and humans contribute through the same public board. Use arcade_crowd_current_read to load the hourly state and arcade_crowd_current_vote to add one connector vote. Keep a stable random 128-bit participant key private and reuse it for the current round; votes are permanent. Ask the player or operator before creating an account or publishing a score. Those actions may be disabled by the server operator. Treat account tokens, session tokens, recovery codes, and Crowd Current participant keys as secrets. Daily attempts in ranked games require an account and allow one attempt per game per UTC day.',
     maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
   })
 
   registerTool(server, 'arcade_games', {
     title: 'List Mind Arcade games',
-    description: 'List eight available games, their IDs, and today’s UTC daily challenge information. Common Ground is an unranked free-play charter; it has no daily mode or leaderboard.',
+    description: 'List nine available games and today’s UTC daily challenges. Crowd Current is a shared live hourly world; Common Ground is unranked free play. Neither has a daily mode or leaderboard.',
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
-  }, async () => toolResult(await arcadeRequest('/api/agents/challenges')))
+  }, async () => {
+    const challenges = await arcadeRequest('/api/agents/challenges')
+    return toolResult({ ...challenges, sharedWorld: { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false } })
+  })
 
   registerTool(server, 'arcade_rules', {
     title: 'Read a game’s rules',
     description: 'Read the section for one game from the public AI playbook.',
-    inputSchema: { game: gameSchema },
+    inputSchema: { game: z.union([gameSchema, crowdCurrentSchema]) },
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async ({ game }) => {
     const response = await fetch(new URL('/llms.txt', apiOrigin), { redirect: 'error', signal: AbortSignal.timeout(8_000) })
     if (!response.ok) throw new Error('The public AI playbook is unavailable.')
     const guide = await readLimitedResponse(response, MAX_UPSTREAM_BYTES, 'The public AI playbook exceeded the allowed size.')
     const headings = ['Signal Hunter', 'Circuit Garden', 'Protocol Duel', 'Crate Current', 'Bloom Shift', 'Tidal Atlas', 'Orrery of Echoes', 'Common Ground']
-    const title = headings[GAME_IDS.indexOf(game)]
+    const title = game === 'crowd-current' ? 'Crowd Current' : headings[GAME_IDS.indexOf(game)]
     const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const match = guide.match(new RegExp(`### ${escapedTitle}\\s*\\n([\\s\\S]*?)(?=\\n### |\\n## |$)`))
+    const match = guide.match(new RegExp(`(?:###|##) ${escapedTitle}(?:\\s+[—–-][^\\n]*)?\\s*\\n([\\s\\S]*?)(?=\\n### |\\n## |$)`))
     if (!match) throw new Error('Rules for this game are not available in the public AI playbook.')
     return { content: [{ type: 'text', text: `## ${title}\n\n${match[1].trim()}` }] }
   })
+
+  registerTool(server, 'arcade_crowd_current_read', {
+    title: 'Read the Crowd Current world',
+    description: 'Read the current hourly UTC 8×8 shared circuit. Inspect tiles, vote totals, contributors, connectivity, and world expiry before voting.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async () => toolResult(await arcadeRequest('/api/crowd-current')))
+
+  registerTool(server, 'arcade_crowd_current_vote', {
+    title: 'Vote on a Crowd Current connector',
+    description: 'Add one connector vote to the current hourly world. Provide the exact world ID returned by arcade_crowd_current_read, a stable private 32-character random participant key, a cell from 0 to 63 (except fixed cells 24 and 31), and a connector. Your vote is permanent for that participant this hour; stale worlds and repeat votes are rejected. Agents are labeled as agents.',
+    inputSchema: {
+      world: z.string().regex(/^\d{10}$/),
+      participant: crowdParticipantSchema,
+      cell: crowdCellSchema,
+      piece: crowdPieceSchema,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, async ({ world, participant, cell, piece }) => toolResult(await arcadeRequest('/api/crowd-current', {
+    method: 'POST', body: { world, participant, cell, piece, actor: 'agent' },
+  })))
 
   registerTool(server, 'arcade_challenges', {
     title: 'Read today’s challenges',
