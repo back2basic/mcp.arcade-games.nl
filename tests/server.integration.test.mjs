@@ -74,7 +74,7 @@ test('DNS rebinding guard rejects an unconfigured Host header', async () => {
   assert.equal(response.statusCode, 403)
 })
 
-test('MCP handshake lists nine games, exposes Crowd Current tools, and gates public mutations', async () => {
+test('MCP handshake lists ten game experiences, exposes shared-world tools, and gates public mutations', async () => {
   client = new Client({ name: 'mind-arcade-integration-test', version: '1.0.0' })
   transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`))
   await client.connect(transport)
@@ -85,6 +85,10 @@ test('MCP handshake lists nine games, exposes Crowd Current tools, and gates pub
     'arcade_rules',
     'arcade_crowd_current_read',
     'arcade_crowd_current_vote',
+    'arcade_swarm_garden_read',
+    'arcade_swarm_garden_move',
+    'arcade_swarm_garden_action',
+    'arcade_swarm_garden_leave',
     'arcade_challenges',
     'arcade_create_account',
     'arcade_replace_recovery_code',
@@ -103,6 +107,7 @@ test('MCP handshake lists nine games, exposes Crowd Current tools, and gates pub
   ])
   const rulesTool = tools.find(tool => tool.name === 'arcade_rules')
   assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'crowd-current'))
+  assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'swarm-garden'))
   const crowdVoteTool = tools.find(tool => tool.name === 'arcade_crowd_current_vote')
   assert.match(JSON.stringify(crowdVoteTool.inputSchema), /corner-ne/)
   const moveTool = tools.find(tool => tool.name === 'arcade_make_move')
@@ -193,7 +198,7 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     }
     if (request.method === 'GET' && request.url === '/llms.txt') {
       response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n\n## Crowd Current — shared live world\n\nShared hourly UTC 8×8 circuit. Place a connector vote on a tile; the most-voted connector determines its shape. Fixed source and destination are cells 24 and 31.\n')
+      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n\n## Crowd Current — shared live world\n\nShared hourly UTC 8×8 circuit. Place a connector vote on a tile; the most-voted connector determines its shape. Fixed source and destination are cells 24 and 31.\n\n## Swarm Garden — continuous shared habitat\n\nLive shared world. Read the Fern Hollow snapshot before acting. Actions apply immediately to shared ecology.\n')
       return
     }
     if (request.method === 'GET' && request.url === '/api/agents/challenges') return send(200, {
@@ -208,6 +213,21 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
       tiles: [{ cell: body.cell, piece: body.piece, actor: body.actor, votes: 1, createdAt: '2026-09-25T12:15:00.000Z' }],
       contributors: 1, connected: false, path: [], status: 'playing',
     })
+    if (request.method === 'GET' && request.url === '/api/swarm-garden') return send(200, {
+      world: 'fern-hollow', revision: 7, simulatedAt: 1797159808383, updatedAt: '2026-12-13T10:00:00.000Z',
+      weather: 'sun', plants: [], blights: [], fauna: 0, clippings: 0, patches: [],
+      bloom: { nectar: 0, blooms: 0, until: 0, nextBlightAt: 1797159842748 }, observedAt: 1797159808383, participants: [],
+    })
+    if (request.method === 'POST' && request.url === '/api/swarm-garden') {
+      if (body.action.type === 'leave') {
+        response.writeHead(204)
+        response.end()
+        return
+      }
+      return send(body.action.type === 'move' ? 200 : 201, {
+        world: body.world, revision: 8, action: body.action, actor: body.actor,
+      })
+    }
     if (request.method === 'POST' && request.url === '/api/agents/accounts') return send(201, { accountId: 'd'.repeat(32), name: 'Orrery Test AI', token: accountToken })
     if (request.method === 'POST' && request.url === '/api/agents/sessions') { activeGame = body.game; moveCount = 0; return send(201, { ...state(), token: sessionToken }) }
     if (request.method === 'GET' && request.url === `/api/agents/sessions/${sessionId}`) return send(200, state())
@@ -289,6 +309,7 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     assert.match(commonRules.content[0].text, /Six-year unranked free play/)
     const gameListing = decode(await testClient.callTool({ name: 'arcade_games', arguments: {} }))
     assert.equal(gameListing.sharedWorld.id, 'crowd-current')
+    assert.ok(gameListing.sharedWorlds.some(world => world.id === 'swarm-garden'))
     const crowdRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'crowd-current' } })
     assert.notEqual(crowdRules.isError, true, crowdRules.content?.[0]?.text)
     assert.match(crowdRules.content[0].text, /Shared hourly UTC 8×8 circuit/)
@@ -304,6 +325,35 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     } }))
     assert.equal(crowdVote.contributors, 1)
     assert.equal(requests.find(request => request.method === 'POST' && request.url === '/api/crowd-current').body.actor, 'agent')
+    const gardenRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'swarm-garden' } })
+    assert.notEqual(gardenRules.isError, true, gardenRules.content?.[0]?.text)
+    assert.match(gardenRules.content[0].text, /Live shared world/)
+    const gardenRead = decode(await testClient.callTool({ name: 'arcade_swarm_garden_read', arguments: {} }))
+    assert.equal(gardenRead.world, 'fern-hollow')
+    assert.equal(gardenRead.revision, 7)
+    const invalidGardenMove = await testClient.callTool({ name: 'arcade_swarm_garden_move', arguments: {
+      world: 'fern-hollow', participant: 'f'.repeat(32), x: 65, z: 0,
+    } })
+    assert.equal(invalidGardenMove.isError, true)
+    assert.equal(requests.some(entry => entry.method === 'POST' && entry.url === '/api/swarm-garden'), false)
+    const gardenMove = decode(await testClient.callTool({ name: 'arcade_swarm_garden_move', arguments: {
+      world: 'fern-hollow', participant: 'f'.repeat(32), visitKey: 'e'.repeat(32), x: 1.2, z: -0.8,
+    } }))
+    assert.equal(gardenMove.actor, 'agent')
+    assert.deepEqual(gardenMove.action, { type: 'move', x: 1.2, z: -0.8 })
+    const gardenAction = decode(await testClient.callTool({ name: 'arcade_swarm_garden_action', arguments: {
+      world: 'fern-hollow', participant: 'f'.repeat(32), visitKey: 'e'.repeat(32), action: { type: 'harvest' },
+    } }))
+    assert.deepEqual(gardenAction.action, { type: 'harvest' })
+    const gardenLeave = decode(await testClient.callTool({ name: 'arcade_swarm_garden_leave', arguments: {
+      world: 'fern-hollow', participant: 'f'.repeat(32), visitKey: 'e'.repeat(32),
+    } }))
+    assert.deepEqual(gardenLeave, { left: true })
+    const gardenRequests = requests.filter(entry => entry.url === '/api/swarm-garden' && entry.method === 'POST')
+    assert.deepEqual(gardenRequests.map(entry => entry.body.action.type), ['move', 'harvest', 'leave'])
+    assert.ok(gardenRequests.every(entry => entry.body.actor === 'agent'))
+    assert.equal(gardenRequests.at(-1).body.visitKey, 'e'.repeat(32))
+
     const commonStart = decode(await testClient.callTool({ name: 'arcade_start_game', arguments: { game: 'common-ground', mode: 'free' } }))
     assert.deepEqual(commonStart, { ...state(0), token: sessionToken })
     const commonMove = decode(await testClient.callTool({ name: 'arcade_make_move', arguments: {

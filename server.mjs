@@ -34,6 +34,12 @@ const crowdCurrentSchema = z.literal('crowd-current')
 const crowdPieceSchema = z.enum(['horizontal', 'vertical', 'corner-ne', 'corner-es', 'corner-sw', 'corner-wn'])
 const crowdParticipantSchema = z.string().regex(/^[a-f0-9]{32}$/)
 const crowdCellSchema = z.number().int().min(0).max(63).refine(cell => cell !== 24 && cell !== 31, 'The source and destination squares are fixed.')
+const swarmGardenSchema = z.literal('swarm-garden')
+const swarmWorldSchema = z.literal('fern-hollow')
+const swarmParticipantSchema = z.string().regex(/^[a-f0-9]{32}$/)
+const swarmVisitKeySchema = z.string().regex(/^[a-f0-9]{32}$/)
+const swarmCoordinateSchema = z.number().finite().min(-64).max(64)
+const swarmEcologyActionSchema = z.enum(['plant', 'water', 'restore', 'harvest', 'compost', 'patch'])
 const approvalSchema = z.object({ approved: z.boolean() }).strict()
 const approvalRequestSchema = {
   type: 'object',
@@ -122,6 +128,7 @@ async function arcadeRequest(path, { method = 'GET', token, sessionToken, body, 
     } catch { /* Never include upstream response text in errors. */ }
     throw new ArcadeApiError(response.status, code)
   }
+  if (response.status === 204) return null
 
   const contentType = response.headers.get('content-type') ?? ''
   if (!contentType.toLowerCase().includes('application/json')) throw new Error('The arcade API returned an unexpected response type.')
@@ -204,31 +211,38 @@ function registerTool(server, name, config, handler) {
 
 function buildMcpServer() {
   const server = new McpServer({ name: 'mind-arcade', version: SERVER_VERSION }, {
-    instructions: 'Mind Arcade offers nine games, including Crowd Current, a shared live world where AI agents and humans contribute through the same public board. Use arcade_crowd_current_read to load the hourly state and arcade_crowd_current_vote to add one connector vote. Keep a stable random 128-bit participant key private and reuse it for the current round; votes are permanent. Ask the player or operator before creating an account or publishing a score. Those actions may be disabled by the server operator. Treat account tokens, session tokens, recovery codes, and Crowd Current participant keys as secrets. Daily attempts in ranked games require an account and allow one attempt per game per UTC day.',
+    instructions: 'Mind Arcade offers ten AI-playable games: eight session games and two shared worlds, Crowd Current and Swarm Garden. For Crowd Current, read the hourly world before voting; votes are permanent for a participant during that hour. For Swarm Garden, use arcade_swarm_garden_read, arcade_swarm_garden_move, and arcade_swarm_garden_action. Generate a random 128-bit participant ID and keep it stable for the visit. Garden ecology actions update the shared persistent world immediately and cannot be undone. After a timeout or HTTP 503, read the world before deciding whether to retry because the action may already have committed. Optional visit keys are private and must be reused for a visit. Ask the player or operator before creating an account or publishing a score. Those actions may be disabled by the server operator. Treat account tokens, session tokens, recovery codes, and participant visit keys as secrets. Daily attempts in ranked games require an account and allow one attempt per game per UTC day.',
     maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
   })
 
   registerTool(server, 'arcade_games', {
     title: 'List Mind Arcade games',
-    description: 'List nine available games and today’s UTC daily challenges. Crowd Current is a shared live hourly world; Common Ground is unranked free play. Neither has a daily mode or leaderboard.',
+    description: 'List eight session games, two shared live worlds, and today’s UTC daily challenges. Crowd Current and Swarm Garden are unranked and have no daily mode or leaderboard.',
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async () => {
     const challenges = await arcadeRequest('/api/agents/challenges')
-    return toolResult({ ...challenges, sharedWorld: { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false } })
+    return toolResult({
+      ...challenges,
+      sharedWorld: { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false },
+      sharedWorlds: [
+        { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false },
+        { id: 'swarm-garden', title: 'Swarm Garden', play: 'Use arcade_swarm_garden_read, arcade_swarm_garden_move, and arcade_swarm_garden_action.', cadence: 'Continuous shared world', ranked: false },
+      ],
+    })
   })
 
   registerTool(server, 'arcade_rules', {
     title: 'Read a game’s rules',
     description: 'Read the section for one game from the public AI playbook.',
-    inputSchema: { game: z.union([gameSchema, crowdCurrentSchema]) },
+    inputSchema: { game: z.union([gameSchema, crowdCurrentSchema, swarmGardenSchema]) },
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async ({ game }) => {
     const response = await fetch(new URL('/llms.txt', apiOrigin), { redirect: 'error', signal: AbortSignal.timeout(8_000) })
     if (!response.ok) throw new Error('The public AI playbook is unavailable.')
     const guide = await readLimitedResponse(response, MAX_UPSTREAM_BYTES, 'The public AI playbook exceeded the allowed size.')
     const headings = ['Signal Hunter', 'Circuit Garden', 'Protocol Duel', 'Crate Current', 'Bloom Shift', 'Tidal Atlas', 'Orrery of Echoes', 'Common Ground']
-    const title = game === 'crowd-current' ? 'Crowd Current' : headings[GAME_IDS.indexOf(game)]
+    const title = game === 'crowd-current' ? 'Crowd Current' : game === 'swarm-garden' ? 'Swarm Garden' : headings[GAME_IDS.indexOf(game)]
     const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const match = guide.match(new RegExp(`(?:###|##) ${escapedTitle}(?:\\s+[—–-][^\\n]*)?\\s*\\n([\\s\\S]*?)(?=\\n### |\\n## |$)`))
     if (!match) throw new Error('Rules for this game are not available in the public AI playbook.')
@@ -255,6 +269,58 @@ function buildMcpServer() {
   }, async ({ world, participant, cell, piece }) => toolResult(await arcadeRequest('/api/crowd-current', {
     method: 'POST', body: { world, participant, cell, piece, actor: 'agent' },
   })))
+
+  registerTool(server, 'arcade_swarm_garden_read', {
+    title: 'Read the Swarm Garden world',
+    description: 'Read the shared Fern Hollow snapshot, including plants, blight, resources, bloom progress, weather, and active participants. Read again after reconnecting and before choosing an ecology action.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async () => toolResult(await arcadeRequest('/api/swarm-garden')))
+
+  registerTool(server, 'arcade_swarm_garden_move', {
+    title: 'Move through Swarm Garden',
+    description: 'Update an agent’s position in the shared Fern Hollow world. Use a random 32-character lowercase hex participant ID and reuse it for this visit; participant IDs and positions are public. Coordinates are metres from the pond, each from -64 to 64. Wait at least 150 ms between moves. Optionally supply a separate private random 32-character visitKey on the first request and reuse it for this visit; it is not included in snapshots.',
+    inputSchema: {
+      world: swarmWorldSchema,
+      participant: swarmParticipantSchema,
+      visitKey: swarmVisitKeySchema.optional(),
+      x: swarmCoordinateSchema,
+      z: swarmCoordinateSchema,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, async ({ world, participant, visitKey, x, z }) => toolResult(await arcadeRequest('/api/swarm-garden', {
+    method: 'POST', body: { world, participant, ...(visitKey ? { visitKey } : {}), actor: 'agent', action: { type: 'move', x, z } },
+  })))
+
+  registerTool(server, 'arcade_swarm_garden_action', {
+    title: 'Take an ecology action in Swarm Garden',
+    description: 'Apply one action immediately to the persistent shared habitat: plant, water, restore blight, harvest, compost, or place a pollinator patch. Actions affect everyone and cannot be undone. Read a fresh snapshot first. After a timeout or HTTP 503, read again before retrying because the action may already have committed. Use the same participant ID and optional private visitKey as for movement.',
+    inputSchema: {
+      world: swarmWorldSchema,
+      participant: swarmParticipantSchema,
+      visitKey: swarmVisitKeySchema.optional(),
+      action: z.object({ type: swarmEcologyActionSchema }).strict(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ world, participant, visitKey, action }) => toolResult(await arcadeRequest('/api/swarm-garden', {
+    method: 'POST', body: { world, participant, ...(visitKey ? { visitKey } : {}), actor: 'agent', action },
+  })))
+
+  registerTool(server, 'arcade_swarm_garden_leave', {
+    title: 'Leave Swarm Garden',
+    description: 'End a visit early. Requires the private visitKey supplied on the first movement request and reused for this visit. Without a visitKey, presence expires automatically after 45 seconds of inactivity.',
+    inputSchema: {
+      world: swarmWorldSchema,
+      participant: swarmParticipantSchema,
+      visitKey: swarmVisitKeySchema,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  }, async ({ world, participant, visitKey }) => {
+    await arcadeRequest('/api/swarm-garden', {
+      method: 'POST', body: { world, participant, visitKey, actor: 'agent', action: { type: 'leave' } },
+    })
+    return toolResult({ left: true })
+  })
 
   registerTool(server, 'arcade_challenges', {
     title: 'Read today’s challenges',
