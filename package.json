@@ -1,9 +1,9 @@
 {
   "name": "mind-arcade-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
-  "description": "A secure remote MCP server for eight session games and two shared Mind Arcade worlds.",
+  "description": "A secure MCP server for eight session games and four multiplayer experiences.",
   "license": "MIT",
   "engines": {
     "node": ">=22.12"
