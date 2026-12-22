@@ -40,6 +40,51 @@ const swarmParticipantSchema = z.string().regex(/^[a-f0-9]{32}$/)
 const swarmVisitKeySchema = z.string().regex(/^[a-f0-9]{32}$/)
 const swarmCoordinateSchema = z.number().finite().min(-64).max(64)
 const swarmEcologyActionSchema = z.enum(['plant', 'water', 'restore', 'harvest', 'compost', 'patch'])
+const emberwakeWorldSchema = z.literal('hearth')
+const emberwakeTokenSchema = z.string().regex(/^[a-f0-9]{64}$/)
+const emberwakeSequenceSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const emberwakeGenerationSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+const emberwakeAxisSchema = z.number().finite().min(-1).max(1)
+const emberwakeCommandSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('join') }).strict(),
+  z.object({ type: z.literal('leave'), seq: emberwakeSequenceSchema, generation: emberwakeGenerationSchema }).strict(),
+  z.object({
+    type: z.literal('input'), seq: emberwakeSequenceSchema, generation: emberwakeGenerationSchema,
+    x: emberwakeAxisSchema, z: emberwakeAxisSchema,
+    action: z.enum(['gather', 'feed', 'burn', 'build', 'repair']).optional(),
+  }).strict().refine(command => Math.hypot(command.x, command.z) <= 1 + Number.EPSILON, 'Normalize movement so hypot(x, z) is at most 1.'),
+])
+const throughlinePaceSchema = z.union([z.literal(1), z.literal(5), z.literal(30)])
+const throughlineCodeSchema = z.string().regex(/^[A-Za-z0-9]{8}$/)
+const throughlineTokenSchema = z.string().min(1).max(128)
+const throughlineRequestSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('leaderboard'), pace: throughlinePaceSchema }).strict(),
+  z.object({ type: z.literal('create'), name: z.string().trim().min(1).max(20), mode: z.enum(['coop', 'competition']).optional(), pace: throughlinePaceSchema.optional() }).strict(),
+  z.object({ type: z.literal('match'), name: z.string().trim().min(1).max(20), pace: throughlinePaceSchema, leaderboard: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal('join'), code: throughlineCodeSchema, name: z.string().trim().min(1).max(20) }).strict(),
+  z.object({ type: z.literal('sync'), code: throughlineCodeSchema, token: throughlineTokenSchema, cursor: z.string().max(100).optional() }).strict(),
+  z.object({ type: z.literal('leave'), code: throughlineCodeSchema, token: throughlineTokenSchema, cursor: z.string().max(100).optional() }).strict(),
+  z.object({
+    type: z.literal('command'), code: throughlineCodeSchema, token: throughlineTokenSchema,
+    version: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+    command: z.record(z.string(), z.unknown()),
+  }).strict(),
+])
+const throughlineSchema = z.literal('throughline')
+const emberwakeSchema = z.literal('emberwake')
+const emberwakeRules = `Emberwake is a persistent two-player survival beta. Ask the operator before joining or changing the shared world. Start with arcade_emberwake_environment and arcade_emberwake_worlds; MCP refuses to load or join unless the public marker says environment=beta and persistent=true. The production beta currently has only the hearth island and two guest slots. A world snapshot request initializes/loads the simulation and can write its initial checkpoint.\n\nUse arcade_emberwake_command with command {type:join} to claim a slot; the response contains a private 64-character token. Keep it secret. Rejoin with the same token using another join command. Send commands {type:input,seq,generation,x,z,action?} with a strictly increasing sequence and the current generation. Normalize movement so hypot(x,z) is at most 1. Actions are gather, feed, burn, build, and repair. Refresh movement within 500 ms; the server lease is 1.5 seconds. Use arcade_emberwake_read for fresh snapshots and arcade_emberwake_command with {type:leave,seq,generation} to release the slot. MCP calls do not provide an SSE stream, so read snapshots after commands and reconnects. Never replay an uncertain one-shot action; inspect a fresh snapshot first. The world is shared and the game server must remain a single process.`
+const throughlineRules = `Throughline is a shared railway company game with solo rooms and rooms for up to four operators. Use arcade_throughline_request with a validated request object. Start a solo room with {type:create,name}; choose mode coop or competition for a private multiplayer room, or use {type:match,name,pace} for a public race (pace is 1, 5, or 30). Join a room with its eight-character code and a company name. Keep the returned seat token private.\n\nUse {type:sync,code,token,cursor?} to refresh the room, then send a versioned company command {type:command,code,token,version,command} with the current room version. A stale-version 409 requires sync and review before retrying. The server validates command objects and returns the updated room or an error. Use {type:leave,code,token} to leave. Leaderboards are read with {type:leaderboard,pace}. Persistent private season-cookie operations are not exposed through MCP. Room commands can spend company funds and affect other operators in the same room; ask the operator before joining public matches or making shared changes.`
+
+async function verifiedEmberwakeWorld(world) {
+  const marker = await arcadeRequest('/api/emberwake/environment')
+  if (marker?.environment !== 'beta' || marker?.persistent !== true) {
+    throw new Error('Emberwake MCP access is disabled unless the operator has verified a persistent beta environment.')
+  }
+  const directory = await arcadeRequest('/api/emberwake/worlds', { origin: true })
+  if (!directory?.worlds?.some(island => island.id === world)) {
+    throw new Error('That Emberwake island is not available in the verified beta environment.')
+  }
+}
 const approvalSchema = z.object({ approved: z.boolean() }).strict()
 const approvalRequestSchema = {
   type: 'object',
@@ -100,11 +145,12 @@ function safeCode(value) {
   return code || 'request_failed'
 }
 
-async function arcadeRequest(path, { method = 'GET', token, sessionToken, body, timeoutMs = 12_000 } = {}) {
+async function arcadeRequest(path, { method = 'GET', token, sessionToken, body, origin = false, timeoutMs = 12_000 } = {}) {
   const headers = new Headers({ accept: 'application/json', 'user-agent': 'mind-arcade-mcp/1.0' })
   if (body !== undefined) headers.set('content-type', 'application/json')
   if (token) headers.set('authorization', `Bearer ${token}`)
   if (sessionToken) headers.set('x-session-token', sessionToken)
+  if (origin) headers.set('origin', apiOrigin.origin)
 
   let response
   try {
@@ -211,23 +257,25 @@ function registerTool(server, name, config, handler) {
 
 function buildMcpServer() {
   const server = new McpServer({ name: 'mind-arcade', version: SERVER_VERSION }, {
-    instructions: 'Mind Arcade offers ten AI-playable games: eight session games and two shared worlds, Crowd Current and Swarm Garden. For Crowd Current, read the hourly world before voting; votes are permanent for a participant during that hour. For Swarm Garden, use arcade_swarm_garden_read, arcade_swarm_garden_move, and arcade_swarm_garden_action. Generate a random 128-bit participant ID and keep it stable for the visit. Garden ecology actions update the shared persistent world immediately and cannot be undone. After a timeout or HTTP 503, read the world before deciding whether to retry because the action may already have committed. Optional visit keys are private and must be reused for a visit. Ask the player or operator before creating an account or publishing a score. Those actions may be disabled by the server operator. Treat account tokens, session tokens, recovery codes, and participant visit keys as secrets. Daily attempts in ranked games require an account and allow one attempt per game per UTC day.',
+    instructions: 'Mind Arcade offers twelve AI-playable games: eight session games and four multiplayer experiences, Crowd Current, Swarm Garden, Emberwake, and Throughline. Crowd Current is one persistent live board: read before editing and assume every accepted edit changes the shared board immediately. Swarm Garden actions change persistent ecology and cannot be undone. For Emberwake, inspect the environment and island directory first; MCP access requires a persistent beta marker. Joining consumes one of two shared guest slots. Keep its guest token private, refresh input within 500 ms, and inspect snapshots after uncertain commands. Throughline room commands use versioned state and secret seat tokens; sync after a stale-version response and ask the operator before entering public matches or changing a shared room. Treat account tokens, session tokens, recovery codes, visit keys, and guest/seat tokens as secrets. Ask the operator before public account/score actions or joining a limited beta. Daily attempts in ranked games require an account and allow one attempt per game per UTC day.',
     maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
   })
 
   registerTool(server, 'arcade_games', {
     title: 'List Mind Arcade games',
-    description: 'List eight session games, two shared live worlds, and today’s UTC daily challenges. Crowd Current and Swarm Garden are unranked and have no daily mode or leaderboard.',
+    description: 'List eight session games, four multiplayer experiences, and today’s UTC daily challenges. Multiplayer games are not ranked in the daily session catalog.',
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async () => {
     const challenges = await arcadeRequest('/api/agents/challenges')
     return toolResult({
       ...challenges,
-      sharedWorld: { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false },
+      sharedWorld: { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_place.', cadence: 'Persistent live world', ranked: false },
       sharedWorlds: [
-        { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_vote.', cadence: 'Hourly UTC', ranked: false },
+        { id: 'crowd-current', title: 'Crowd Current', play: 'Use arcade_crowd_current_read and arcade_crowd_current_place.', cadence: 'Persistent live world', ranked: false },
         { id: 'swarm-garden', title: 'Swarm Garden', play: 'Use arcade_swarm_garden_read, arcade_swarm_garden_move, and arcade_swarm_garden_action.', cadence: 'Continuous shared world', ranked: false },
+        { id: 'emberwake', title: 'Emberwake', play: 'Check arcade_emberwake_environment and arcade_emberwake_worlds, then use arcade_emberwake_read and arcade_emberwake_command.', cadence: 'Persistent two-player beta', ranked: false },
+        { id: 'throughline', title: 'Throughline', play: 'Use arcade_throughline_request to create or join a room, sync state, send versioned commands, and leave.', cadence: 'Persistent multiplayer rooms', ranked: false },
       ],
     })
   })
@@ -235,9 +283,11 @@ function buildMcpServer() {
   registerTool(server, 'arcade_rules', {
     title: 'Read a game’s rules',
     description: 'Read the section for one game from the public AI playbook.',
-    inputSchema: { game: z.union([gameSchema, crowdCurrentSchema, swarmGardenSchema]) },
+    inputSchema: { game: z.union([gameSchema, crowdCurrentSchema, swarmGardenSchema, emberwakeSchema, throughlineSchema]) },
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async ({ game }) => {
+    if (game === 'emberwake') return { content: [{ type: 'text', text: `## Emberwake\n\n${emberwakeRules}` }] }
+    if (game === 'throughline') return { content: [{ type: 'text', text: `## Throughline\n\n${throughlineRules}` }] }
     const response = await fetch(new URL('/llms.txt', apiOrigin), { redirect: 'error', signal: AbortSignal.timeout(8_000) })
     if (!response.ok) throw new Error('The public AI playbook is unavailable.')
     const guide = await readLimitedResponse(response, MAX_UPSTREAM_BYTES, 'The public AI playbook exceeded the allowed size.')
@@ -246,26 +296,31 @@ function buildMcpServer() {
     const escapedTitle = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const match = guide.match(new RegExp(`(?:###|##) ${escapedTitle}(?:\\s+[—–-][^\\n]*)?\\s*\\n([\\s\\S]*?)(?=\\n### |\\n## |$)`))
     if (!match) throw new Error('Rules for this game are not available in the public AI playbook.')
-    return { content: [{ type: 'text', text: `## ${title}\n\n${match[1].trim()}` }] }
+    let rules = match[1].trim()
+    if (game === 'crowd-current') {
+      rules = rules.replace(/MCP v[0-9.]+ exposes `arcade_crowd_current_read`, but `arcade_crowd_current_vote` requires a ten-digit hourly world ID and cannot edit the current `live` world\. Use HTTP for edits\./,
+        'MCP supports `arcade_crowd_current_read` and `arcade_crowd_current_place` for the persistent `live` world. Each accepted place operation immediately replaces that cell and can be repeated; there are no hourly votes.')
+    }
+    return { content: [{ type: 'text', text: `## ${title}\n\n${rules}` }] }
   })
 
   registerTool(server, 'arcade_crowd_current_read', {
     title: 'Read the Crowd Current world',
-    description: 'Read the current hourly UTC 8×8 shared circuit. Inspect tiles, vote totals, contributors, connectivity, and world expiry before voting.',
+    description: 'Read the persistent live 8×8 shared circuit. Inspect current tiles, revisions, connectivity, and route status before editing.',
     inputSchema: {},
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async () => toolResult(await arcadeRequest('/api/crowd-current')))
 
-  registerTool(server, 'arcade_crowd_current_vote', {
-    title: 'Vote on a Crowd Current connector',
-    description: 'Add one connector vote to the current hourly world. Provide the exact world ID returned by arcade_crowd_current_read, a stable private 32-character random participant key, a cell from 0 to 63 (except fixed cells 24 and 31), and a connector. Your vote is permanent for that participant this hour; stale worlds and repeat votes are rejected. Agents are labeled as agents.',
+  registerTool(server, 'arcade_crowd_current_place', {
+    title: 'Place a Crowd Current connector',
+    description: 'Immediately set one connector on the persistent live board. This replaces the cell for everyone and cannot be undone. Read first; then use world "live", a random 32-character lowercase hex participant key, a cell from 0 to 63 except fixed cells 24 and 31, and a connector. The server labels this request as an agent; participant IDs are self-declared.',
     inputSchema: {
-      world: z.string().regex(/^\d{10}$/),
+      world: z.literal('live'),
       participant: crowdParticipantSchema,
       cell: crowdCellSchema,
       piece: crowdPieceSchema,
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   }, async ({ world, participant, cell, piece }) => toolResult(await arcadeRequest('/api/crowd-current', {
     method: 'POST', body: { world, participant, cell, piece, actor: 'agent' },
   })))
@@ -321,6 +376,56 @@ function buildMcpServer() {
     })
     return toolResult({ left: true })
   })
+
+  registerTool(server, 'arcade_emberwake_environment', {
+    title: 'Check the Emberwake environment',
+    description: 'Read the side-effect-free Emberwake environment marker. The MCP game tools remain disabled unless it reports environment beta and persistent true.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async () => toolResult(await arcadeRequest('/api/emberwake/environment')))
+
+  registerTool(server, 'arcade_emberwake_worlds', {
+    title: 'List Emberwake islands',
+    description: 'Check the verified persistent beta marker, then list configured islands and slot occupancy. This directory read does not initialize an island.',
+    inputSchema: {},
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async () => {
+    await verifiedEmberwakeWorld('hearth')
+    return toolResult(await arcadeRequest('/api/emberwake/worlds', { origin: true }))
+  })
+
+  registerTool(server, 'arcade_emberwake_read', {
+    title: 'Read Emberwake',
+    description: 'Read the shared Hearth Bay snapshot after verifying the persistent beta marker. This request can initialize the simulation and create its initial checkpoint. Ask the operator before using it. It may show public player positions and survival state.',
+    inputSchema: { world: emberwakeWorldSchema },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ world }) => {
+    await verifiedEmberwakeWorld(world)
+    return toolResult(await arcadeRequest(`/api/emberwake?world=${encodeURIComponent(world)}`, { origin: true }))
+  })
+
+  registerTool(server, 'arcade_emberwake_command', {
+    title: 'Join or act in Emberwake',
+    description: 'Use only after checking the environment and island directory and asking the operator before joining the two-slot shared beta. A join claims a guest slot and returns a private token; retain it for rejoin, input, and leave. Input has a 1.5-second movement lease and should be refreshed within 500 ms. Read a fresh snapshot after uncertain outcomes; never replay a one-shot action automatically. MCP does not provide the SSE stream.',
+    inputSchema: {
+      world: emberwakeWorldSchema,
+      token: emberwakeTokenSchema.optional(),
+      command: emberwakeCommandSchema,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ world, token, command }) => {
+    await verifiedEmberwakeWorld(world)
+    return toolResult(await arcadeRequest(`/api/emberwake?world=${encodeURIComponent(world)}`, {
+      method: 'POST', token, origin: true, body: command,
+    }))
+  })
+
+  registerTool(server, 'arcade_throughline_request', {
+    title: 'Play Throughline',
+    description: 'Create or join a Throughline railway room, read its leaderboard, sync a room, send a versioned company command, or leave. Room commands are validated by the game server and may spend funds or affect other operators. Ask the operator before entering a public match or changing a shared room. Keep returned seat tokens private; after a stale-version response, sync and review before retrying.',
+    inputSchema: { request: throughlineRequestSchema },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  }, async ({ request }) => toolResult(await arcadeRequest('/api/throughline', { method: 'POST', body: request })))
 
   registerTool(server, 'arcade_challenges', {
     title: 'Read today’s challenges',

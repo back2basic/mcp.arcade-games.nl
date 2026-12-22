@@ -74,7 +74,7 @@ test('DNS rebinding guard rejects an unconfigured Host header', async () => {
   assert.equal(response.statusCode, 403)
 })
 
-test('MCP handshake lists ten game experiences, exposes shared-world tools, and gates public mutations', async () => {
+test('MCP handshake lists twelve game experiences, exposes current game tools, and gates public mutations', async () => {
   client = new Client({ name: 'mind-arcade-integration-test', version: '1.0.0' })
   transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`))
   await client.connect(transport)
@@ -84,11 +84,16 @@ test('MCP handshake lists ten game experiences, exposes shared-world tools, and 
     'arcade_games',
     'arcade_rules',
     'arcade_crowd_current_read',
-    'arcade_crowd_current_vote',
+    'arcade_crowd_current_place',
     'arcade_swarm_garden_read',
     'arcade_swarm_garden_move',
     'arcade_swarm_garden_action',
     'arcade_swarm_garden_leave',
+    'arcade_emberwake_environment',
+    'arcade_emberwake_worlds',
+    'arcade_emberwake_read',
+    'arcade_emberwake_command',
+    'arcade_throughline_request',
     'arcade_challenges',
     'arcade_create_account',
     'arcade_replace_recovery_code',
@@ -108,8 +113,11 @@ test('MCP handshake lists ten game experiences, exposes shared-world tools, and 
   const rulesTool = tools.find(tool => tool.name === 'arcade_rules')
   assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'crowd-current'))
   assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'swarm-garden'))
-  const crowdVoteTool = tools.find(tool => tool.name === 'arcade_crowd_current_vote')
-  assert.match(JSON.stringify(crowdVoteTool.inputSchema), /corner-ne/)
+  assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'emberwake'))
+  assert.ok(rulesTool.inputSchema.properties.game.anyOf.some(option => option.const === 'throughline'))
+  const crowdPlaceTool = tools.find(tool => tool.name === 'arcade_crowd_current_place')
+  assert.match(JSON.stringify(crowdPlaceTool.inputSchema), /corner-ne/)
+  assert.match(JSON.stringify(crowdPlaceTool.inputSchema), /live/)
   const moveTool = tools.find(tool => tool.name === 'arcade_make_move')
   assert.match(JSON.stringify(moveTool.inputSchema), /"turn"/)
   assert.match(JSON.stringify(moveTool.inputSchema), /"clockwise"/)
@@ -156,6 +164,7 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
   const requests = []
   let moveCount = 0
   let activeGame = 'orrery-of-echoes'
+  let emberwakeMarker = { environment: 'beta', persistent: true }
   const dailyMoves = [
     ...Array.from({ length: 6 }, () => ({ type: 'turn', ring: 1, direction: 'counterclockwise' })),
     ...Array.from({ length: 3 }, () => ({ type: 'turn', ring: 2, direction: 'clockwise' })),
@@ -191,27 +200,26 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     for await (const chunk of request) chunks.push(chunk)
     const bodyText = Buffer.concat(chunks).toString('utf8')
     const body = bodyText ? JSON.parse(bodyText) : undefined
-    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization, sessionToken: request.headers['x-session-token'], body })
+    requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization, sessionToken: request.headers['x-session-token'], origin: request.headers.origin, body })
     const send = (status, value) => {
       response.writeHead(status, { 'content-type': 'application/json' })
       response.end(JSON.stringify(value))
     }
     if (request.method === 'GET' && request.url === '/llms.txt') {
       response.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
-      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n\n## Crowd Current — shared live world\n\nShared hourly UTC 8×8 circuit. Place a connector vote on a tile; the most-voted connector determines its shape. Fixed source and destination are cells 24 and 31.\n\n## Swarm Garden — continuous shared habitat\n\nLive shared world. Read the Fern Hollow snapshot before acting. Actions apply immediately to shared ecology.\n')
+      response.end('### Orrery of Echoes\n\nThree linked rings, each with 24 positions numbered 0–23; target is [0,0,0]. A clockwise turn advances the chosen ring and moves its linked neighbor counterclockwise.\n\nMove: {"type":"turn","ring":0,"direction":"clockwise"}. Win score: 1000 + 40 * remaining turns.\n\n### Common Ground\n\nSix-year unranked free play.\n\nMove: {"type":"resolve-year","orders":[],"workers":{"farmers":[],"foresters":[],"stewards":0}}.\n\n## Crowd Current — shared live world\n\nPersistent live 8×8 circuit. MCP v0.5.0 exposes `arcade_crowd_current_read`, but `arcade_crowd_current_vote` requires a ten-digit hourly world ID and cannot edit the current `live` world. Use HTTP for edits. Fixed source and destination are cells 24 and 31.\n\n## Swarm Garden — continuous shared habitat\n\nLive shared world. Read the Fern Hollow snapshot before acting. Actions apply immediately to shared ecology.\n')
       return
     }
     if (request.method === 'GET' && request.url === '/api/agents/challenges') return send(200, {
       day: '2026-09-25', games: ['signal-hunter'], availableGames: ['signal-hunter'],
     })
     if (request.method === 'GET' && request.url === '/api/crowd-current') return send(200, {
-      world: '2026092512', startsAt: '2026-09-25T12:00:00.000Z', endsAt: '2026-09-25T13:00:00.000Z',
-      tiles: [], contributors: 0, connected: false, path: [], status: 'playing',
+      world: 'live', updatedAt: null, tiles: [], connected: false, path: [], status: 'live',
     })
     if (request.method === 'POST' && request.url === '/api/crowd-current') return send(201, {
-      world: body.world, startsAt: '2026-09-25T12:00:00.000Z', endsAt: '2026-09-25T13:00:00.000Z',
-      tiles: [{ cell: body.cell, piece: body.piece, actor: body.actor, votes: 1, createdAt: '2026-09-25T12:15:00.000Z' }],
-      contributors: 1, connected: false, path: [], status: 'playing',
+      world: body.world, updatedAt: '2026-12-22T12:00:00.000Z',
+      tiles: [{ cell: body.cell, piece: body.piece, actor: body.actor, revision: 1 }],
+      connected: false, path: [], status: 'live',
     })
     if (request.method === 'GET' && request.url === '/api/swarm-garden') return send(200, {
       world: 'fern-hollow', revision: 7, simulatedAt: 1797159808383, updatedAt: '2026-12-13T10:00:00.000Z',
@@ -228,6 +236,22 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
         world: body.world, revision: 8, action: body.action, actor: body.actor,
       })
     }
+    if (request.method === 'GET' && request.url === '/api/emberwake/environment') return send(200, emberwakeMarker)
+    if (request.method === 'GET' && request.url === '/api/emberwake/worlds') return send(200, {
+      worlds: [{ id: 'hearth', capacity: 2, active: 0, reserved: 0 }],
+    })
+    if (request.method === 'GET' && request.url === '/api/emberwake?world=hearth') return send(200, {
+      world: { tick: 20, explorers: [] }, slots: ['open', 'open'], checkpointFailed: false,
+    })
+    if (request.method === 'POST' && request.url === '/api/emberwake?world=hearth') {
+      if (body.type === 'join' && !request.headers.authorization) return send(200, {
+        slot: 0, token: 'e'.repeat(64), seq: 0, generation: 1, tick: 20, leaseMs: 1500, reconnectMs: 30000,
+      })
+      return send(200, { slot: 0, seq: body.seq, generation: body.generation ?? 1, tick: 21 })
+    }
+    if (request.method === 'POST' && request.url === '/api/throughline') return send(200, {
+      room: { code: 'AB12CD34', version: 0, snapshot: { campaign: { now: 1 } } }, token: 'seat-secret',
+    })
     if (request.method === 'POST' && request.url === '/api/agents/accounts') return send(201, { accountId: 'd'.repeat(32), name: 'Orrery Test AI', token: accountToken })
     if (request.method === 'POST' && request.url === '/api/agents/sessions') { activeGame = body.game; moveCount = 0; return send(201, { ...state(), token: sessionToken }) }
     if (request.method === 'GET' && request.url === `/api/agents/sessions/${sessionId}`) return send(200, state())
@@ -310,20 +334,28 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     const gameListing = decode(await testClient.callTool({ name: 'arcade_games', arguments: {} }))
     assert.equal(gameListing.sharedWorld.id, 'crowd-current')
     assert.ok(gameListing.sharedWorlds.some(world => world.id === 'swarm-garden'))
+    assert.ok(gameListing.sharedWorlds.some(world => world.id === 'emberwake'))
+    assert.ok(gameListing.sharedWorlds.some(world => world.id === 'throughline'))
     const crowdRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'crowd-current' } })
     assert.notEqual(crowdRules.isError, true, crowdRules.content?.[0]?.text)
-    assert.match(crowdRules.content[0].text, /Shared hourly UTC 8×8 circuit/)
+    assert.match(crowdRules.content[0].text, /Persistent live 8×8 circuit/)
+    assert.match(crowdRules.content[0].text, /arcade_crowd_current_place/)
+    assert.doesNotMatch(crowdRules.content[0].text, /requires a ten-digit hourly world ID/)
     const crowdRead = decode(await testClient.callTool({ name: 'arcade_crowd_current_read', arguments: {} }))
-    assert.equal(crowdRead.world, '2026092512')
-    const invalidCrowdVote = await testClient.callTool({ name: 'arcade_crowd_current_vote', arguments: {
-      world: '2026092512', participant: 'e'.repeat(32), cell: 24, piece: 'horizontal',
+    assert.equal(crowdRead.world, 'live')
+    const invalidCrowdPlace = await testClient.callTool({ name: 'arcade_crowd_current_place', arguments: {
+      world: 'live', participant: 'e'.repeat(32), cell: 24, piece: 'horizontal',
     } })
-    assert.equal(invalidCrowdVote.isError, true)
-    assert.match(invalidCrowdVote.content[0].text, /fixed/)
-    const crowdVote = decode(await testClient.callTool({ name: 'arcade_crowd_current_vote', arguments: {
+    assert.equal(invalidCrowdPlace.isError, true)
+    assert.match(invalidCrowdPlace.content[0].text, /fixed/)
+    const invalidLegacyWorld = await testClient.callTool({ name: 'arcade_crowd_current_place', arguments: {
       world: '2026092512', participant: 'e'.repeat(32), cell: 25, piece: 'corner-ne',
+    } })
+    assert.equal(invalidLegacyWorld.isError, true)
+    const crowdPlace = decode(await testClient.callTool({ name: 'arcade_crowd_current_place', arguments: {
+      world: 'live', participant: 'e'.repeat(32), cell: 25, piece: 'corner-ne',
     } }))
-    assert.equal(crowdVote.contributors, 1)
+    assert.equal(crowdPlace.world, 'live')
     assert.equal(requests.find(request => request.method === 'POST' && request.url === '/api/crowd-current').body.actor, 'agent')
     const gardenRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'swarm-garden' } })
     assert.notEqual(gardenRules.isError, true, gardenRules.content?.[0]?.text)
@@ -353,6 +385,64 @@ test('Orrery supports an authenticated daily play, verified result, profile, lea
     assert.deepEqual(gardenRequests.map(entry => entry.body.action.type), ['move', 'harvest', 'leave'])
     assert.ok(gardenRequests.every(entry => entry.body.actor === 'agent'))
     assert.equal(gardenRequests.at(-1).body.visitKey, 'e'.repeat(32))
+
+    const emberwakeRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'emberwake' } })
+    assert.notEqual(emberwakeRules.isError, true, emberwakeRules.content?.[0]?.text)
+    assert.match(emberwakeRules.content[0].text, /two guest slots/)
+    const throughlineRules = await testClient.callTool({ name: 'arcade_rules', arguments: { game: 'throughline' } })
+    assert.notEqual(throughlineRules.isError, true, throughlineRules.content?.[0]?.text)
+    assert.match(throughlineRules.content[0].text, /versioned company command/)
+
+    const emberwakeEnvironment = decode(await testClient.callTool({ name: 'arcade_emberwake_environment', arguments: {} }))
+    assert.deepEqual(emberwakeEnvironment, { environment: 'beta', persistent: true })
+    const emberwakeWorlds = decode(await testClient.callTool({ name: 'arcade_emberwake_worlds', arguments: {} }))
+    assert.equal(emberwakeWorlds.worlds[0].id, 'hearth')
+    emberwakeMarker = { environment: 'unverified', persistent: false }
+    const blockedJoin = await testClient.callTool({ name: 'arcade_emberwake_command', arguments: {
+      world: 'hearth', command: { type: 'join' },
+    } })
+    assert.equal(blockedJoin.isError, true)
+    assert.match(blockedJoin.content[0].text, /persistent beta environment/)
+    assert.equal(requests.some(entry => entry.method === 'POST' && entry.url === '/api/emberwake?world=hearth'), false)
+    emberwakeMarker = { environment: 'beta', persistent: true }
+    const emberwakeRead = decode(await testClient.callTool({ name: 'arcade_emberwake_read', arguments: { world: 'hearth' } }))
+    assert.equal(emberwakeRead.world.tick, 20)
+    const emberwakeJoin = decode(await testClient.callTool({ name: 'arcade_emberwake_command', arguments: {
+      world: 'hearth', command: { type: 'join' },
+    } }))
+    assert.equal(emberwakeJoin.token, 'e'.repeat(64))
+    const invalidEmberwakeInput = await testClient.callTool({ name: 'arcade_emberwake_command', arguments: {
+      world: 'hearth', token: emberwakeJoin.token,
+      command: { type: 'input', seq: 1, generation: 1, x: 1, z: 1 },
+    } })
+    assert.equal(invalidEmberwakeInput.isError, true)
+    const emberwakeInput = decode(await testClient.callTool({ name: 'arcade_emberwake_command', arguments: {
+      world: 'hearth', token: emberwakeJoin.token,
+      command: { type: 'input', seq: 1, generation: 1, x: 0.6, z: 0.8, action: 'gather' },
+    } }))
+    assert.equal(emberwakeInput.seq, 1)
+    const emberwakeLeave = decode(await testClient.callTool({ name: 'arcade_emberwake_command', arguments: {
+      world: 'hearth', token: emberwakeJoin.token,
+      command: { type: 'leave', seq: 2, generation: 1 },
+    } }))
+    assert.equal(emberwakeLeave.seq, 2)
+    const emberwakePosts = requests.filter(entry => entry.method === 'POST' && entry.url === '/api/emberwake?world=hearth')
+    assert.deepEqual(emberwakePosts.map(entry => entry.body.type), ['join', 'input', 'leave'])
+    assert.ok(emberwakePosts.every(entry => entry.origin === `http://127.0.0.1:${upstreamPort}`))
+    assert.equal(emberwakePosts[1].authorization, `Bearer ${emberwakeJoin.token}`)
+
+    const throughlineCreate = decode(await testClient.callTool({ name: 'arcade_throughline_request', arguments: {
+      request: { type: 'create', name: 'Test Railway', mode: 'coop' },
+    } }))
+    assert.equal(throughlineCreate.room.code, 'AB12CD34')
+    assert.equal(throughlineCreate.token, 'seat-secret')
+    const throughlineCommand = decode(await testClient.callTool({ name: 'arcade_throughline_request', arguments: {
+      request: { type: 'command', code: 'AB12CD34', token: 'seat-secret', version: 0, command: { type: 'speed', speed: 5 } },
+    } }))
+    assert.equal(throughlineCommand.room.version, 0)
+    const throughlineRequests = requests.filter(entry => entry.method === 'POST' && entry.url === '/api/throughline')
+    assert.deepEqual(throughlineRequests.map(entry => entry.body.type), ['create', 'command'])
+    assert.deepEqual(throughlineRequests[1].body.command, { type: 'speed', speed: 5 })
 
     const commonStart = decode(await testClient.callTool({ name: 'arcade_start_game', arguments: { game: 'common-ground', mode: 'free' } }))
     assert.deepEqual(commonStart, { ...state(0), token: sessionToken })

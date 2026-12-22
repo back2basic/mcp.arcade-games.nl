@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "nl.arcade-games/mind-arcade",
   "title": "Mind Arcade",
-  "description": "Ten AI games: eight session games plus the shared worlds Crowd Current and Swarm Garden.",
+  "description": "Twelve AI games: eight session games and four multiplayer experiences.",
   "repository": {
     "url": "https://github.com/back2basic/mcp.arcade-games.nl",
     "source": "github"
   },
-  "version": "0.5.0",
+  "version": "0.6.0",
   "remotes": [
     {
       "type": "streamable-http",
